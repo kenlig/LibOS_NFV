@@ -18,7 +18,37 @@
  * struct control_hdr, please increment the version number!
  */
 
-#define CONTROL_HDR_VERSION 13
+#define CONTROL_HDR_VERSION 15
+
+/* Multi-core DPDK SoftNIC constants */
+#define IOK_MC_MAX_WORKERS		8
+#define IOK_MC_RX_SLOT_SIZE		2048
+#define IOK_MC_RX_DATA_OFFSET		128
+#define IOK_MC_RX_SLOTS_PER_WORKER	8192
+#define IOK_MC_UDP_HINT_BITS		9
+#define IOK_MC_UDP_HINT_SIZE		(1U << IOK_MC_UDP_HINT_BITS)
+#define IOK_MC_UDP_HINT_MASK		(IOK_MC_UDP_HINT_SIZE - 1U)
+#define IOK_MC_UDP_HINT_NO_KT		0xffU
+#define IOK_MC_UDP_HINT_PACK(port, nr, kt) \
+	(((uint32_t)(uint16_t)(port)) | (((uint32_t)(uint8_t)(nr)) << 16) | (((uint32_t)(uint8_t)(kt)) << 24))
+#define IOK_MC_UDP_HINT_PORT(v)		((uint16_t)((v) & 0xffffU))
+#define IOK_MC_UDP_HINT_NR(v)		((uint8_t)(((v) >> 16) & 0xffU))
+#define IOK_MC_UDP_HINT_KT(v)		((uint8_t)(((v) >> 24) & 0xffU))
+
+/* Deterministic 4-tuple hash shared by IOKernel and Runtime for SO_REUSEPORT
+ * socket/kthread alignment (host byte order inputs, lowbias32 permutation). */
+static inline uint32_t iok_mc_reuseport_hash(uint32_t sip, uint16_t sport,
+					     uint32_t dip, uint16_t dport)
+{
+	uint32_t h = sip ^ (dip * 2654435761U) ^
+		     ((uint32_t)sport << 16) ^ (uint32_t)dport;
+	h ^= h >> 16;
+	h *= 0x7feb352dU;
+	h ^= h >> 15;
+	h *= 0x846ca68bU;
+	h ^= h >> 16;
+	return h;
+}
 
 /* The abstract namespace path for the control socket. */
 #define CONTROL_SOCK_PATH	"/run/iokernel.sock"
@@ -57,6 +87,12 @@ struct runtime_info {
 	struct congestion_info congestion;
 	uint64_t directpath_strides_posted;
 	atomic64_t directpath_strides_consumed;
+	/* M_poll(p): bitmask of worker rxq slots this runtime must poll */
+	uint64_t rx_poll_worker_mask __aligned(CACHE_LINE_SIZE);
+	/* Number of currently bound UDP sockets in this runtime */
+	uint32_t udp_active_sockets;
+	/* Lock-free per-UDP-port socket affinity table: packed (port | nr<<16 | kt<<24) */
+	uint32_t udp_port_hints[IOK_MC_UDP_HINT_SIZE] __aligned(CACHE_LINE_SIZE);
 };
 
 enum {
@@ -79,9 +115,9 @@ struct hardware_queue_spec {
 
 /* describes a runtime kernel thread */
 struct thread_spec {
-	struct queue_spec	rxq;
+	struct queue_spec	rxq[IOK_MC_MAX_WORKERS];
 	struct queue_spec	txpktq;
-	struct queue_spec	txcmdq;
+	struct queue_spec	txcmdq[IOK_MC_MAX_WORKERS];
 	shmptr_t		q_ptrs;
 	pid_t			tid;
 	int32_t			park_efd;
@@ -126,6 +162,9 @@ struct control_hdr {
 	struct sched_spec	sched_cfg;
 	shmptr_t		thread_specs;
 	size_t			shared_reg_page_size;
+	unsigned int		mc_worker_slots;
+	shmptr_t		ingress_buf;
+	size_t			ingress_buf_len;
 };
 
 /* information shared from iokernel to all runtimes */
@@ -141,6 +180,9 @@ struct iokernel_info {
 	bool			transparent_hugepages;
 	bool			no_tx_offloads;
 	uint8_t			min_pkt_size;
+	uint16_t		mc_max_workers;
+	bool			mc_copy_forward;
+	int32_t			mc_numa_node;
 };
 
 BUILD_ASSERT(sizeof(struct iokernel_info) <= IOKERNEL_INFO_SIZE);

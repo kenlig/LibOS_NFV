@@ -53,6 +53,9 @@ struct iokernel_cfg {
 	bool	directpath_active_rss; /* vfio directpath: keep all qs active */
 	bool	azure_arp_mode; /* support Azure by responding to local ARP messages */
 	bool	no_hugepages; /* disable use of reserved hugepages for directpath */
+	uint16_t mc_max_workers; /* configured upper bound of DPDK workers */
+	uint16_t mc_lc_w_min; /* default min dedicated workers per LC container */
+	uint16_t mc_lc_w_max; /* default max dedicated workers per LC container */
 } __aligned(CACHE_LINE_SIZE);
 
 extern struct iokernel_cfg cfg;
@@ -119,25 +122,25 @@ struct thread {
 
 	uint32_t		last_rq_head;
 	uint32_t		last_rq_tail;
-	uint32_t		last_rxq_head;
-	uint32_t		last_rxq_tail;
+	uint32_t		last_rxq_head[IOK_MC_MAX_WORKERS];
+	uint32_t		last_rxq_tail[IOK_MC_MAX_WORKERS];
 
-	uint64_t		rxq_busy_since;
-
-	struct lrpc_chan_out	rxq;
+	uint64_t		rxq_busy_since[IOK_MC_MAX_WORKERS];
+	uint8_t			rx_notify;
 
 	/* useful metrics for scheduling policies */
 	struct thread_metrics	metrics;
 
-	/* 2nd cache line - state used when a thread is active */
+	/* state used when a thread is active */
 	struct proc 	*p;
 	struct list_node	idle_link;
 	uint32_t		last_yield_rcu_gen;
 	uint64_t		wake_gen;
 	uint64_t		change_tsc;
 
+	struct lrpc_chan_out	rxq[IOK_MC_MAX_WORKERS];
 	struct lrpc_chan_in	txpktq;
-	struct lrpc_chan_in	txcmdq;
+	struct lrpc_chan_in	txcmdq[IOK_MC_MAX_WORKERS];
 	uint16_t		at_idx;
 	uint16_t		ts_idx;
 
@@ -145,8 +148,6 @@ struct thread {
 	struct hwq		directpath_hwq;
 	struct hwq		storage_hwq;
 };
-
-BUILD_ASSERT(offsetof(struct thread, rxq.send_tail) <= CACHE_LINE_SIZE);
 
 static inline void thread_enable_sched_poll(struct thread *th)
 {
@@ -225,6 +226,11 @@ struct proc {
 	/* network data */
 	uint32_t		ip_addr;
 	struct rte_flow 		*flow;
+	unsigned int		mc_worker_slots;
+	shmptr_t		ingress_buf_shm;
+	size_t			ingress_buf_len;
+	bool			dma_mapped;
+	struct mc_proc		*mc;
 
 	/* Overfloq queue for completion data */
 	size_t max_overflows;
@@ -357,6 +363,7 @@ extern int data_to_control_efd;
 enum {
 	DATAPLANE_ADD_CLIENT,		/* points to a struct proc */
 	DATAPLANE_REMOVE_CLIENT,	/* points to a struct proc */
+	DATAPLANE_MC_RECONF_DONE,	/* points to a struct mc_reconf_req */
 	DATAPLANE_NR,			/* number of commands */
 };
 
@@ -365,6 +372,7 @@ enum {
  */
 enum {
 	CONTROL_PLANE_REMOVE_CLIENT,	/* points to a struct proc */
+	CONTROL_PLANE_MC_RECONF,	/* points to a struct mc_reconf_req */
 	CONTROL_PLANE_NR,		/* number of commands */
 };
 
@@ -404,6 +412,8 @@ struct tx_pktmbuf_priv {
 	struct thread	*th;
 	unsigned long	completion_data;
 	uint32_t	dst_ip;
+	uint16_t	worker_id;
+	uint16_t	pad;
 };
 
 /*
@@ -461,7 +471,7 @@ enum {
 extern uint64_t stats[NR_STATS];
 
 #ifdef STATS
-#define STAT_INC(stat_name, amt) do { stats[stat_name] += amt; } while (0);
+#define STAT_INC(stat_name, amt) do { __atomic_fetch_add(&stats[stat_name], (amt), __ATOMIC_RELAXED); } while (0);
 #else
 #define STAT_INC(stat_name, amt) ;
 #endif
@@ -553,6 +563,8 @@ extern unsigned int dma_chan_slots_avail(void);
  */
 extern void dp_clients_remove_client(struct proc *p);
 extern void dp_clients_rx_control_lrpcs(void);
+extern bool dp_clients_send_control(uint64_t cmd, unsigned long payload);
+extern bool control_send_dataplane(uint64_t cmd, unsigned long payload);
 extern bool commands_rx(void);
 extern void dpdk_print_eth_stats(void);
 extern int do_dpdk_dma_map(void *buf, size_t len, size_t pgsize,

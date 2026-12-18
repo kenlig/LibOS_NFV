@@ -5,6 +5,7 @@
 
 #include "sched.h"
 #include "defs.h"
+#include "mc.h"
 
 #define BUFSIZE 4096
 
@@ -59,6 +60,7 @@ static void print_stats(void)
 		last_stats[i] = cur_stats[i];
 	}
 
+	mc_print_stats();
 	fflush(stdout);
 }
 

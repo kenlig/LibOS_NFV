@@ -15,8 +15,12 @@
 #include <base/log.h>
 #include <base/lrpc.h>
 
+#include <base/lock.h>
 #include "defs.h"
+#include "mc.h"
 #include "sched.h"
+
+static DEFINE_SPINLOCK(d2c_lock);
 
 #define IP_TO_PROC_ENTRIES	IOKERNEL_MAX_PROC
 
@@ -129,17 +133,10 @@ static void dp_clients_add_client(struct proc *p)
 		goto fail;
 	}
 
-	if (!p->has_directpath) {
-		ret = do_dpdk_dma_map(p->region.base, p->region.len,
-			              proc_pgsize(p), p->page_paddrs);
-		if (ret < 0) {
-			log_err("dp_clients: failed to do dma map");
-			goto fail;
-		}
-
-		ret = dp_clients_setup_flow_tags(p);
-		if (ret < 0)
-			log_warn_once("dp_clients: flow tags unavailable");
+	if (!p->has_directpath && !cfg.vfio_directpath) {
+		(void)dp_clients_setup_flow_tags;
+		/* DMA map is owned by control_thread; attach proc to multi-core workers. */
+		mc_client_attach(p);
 	}
 
 	if (p->has_vfio_directpath)
@@ -152,16 +149,26 @@ fail:
 	dp_clients_remove_client(p);
 }
 
-void proc_release(struct ref *r)
+bool dp_clients_send_control(uint64_t cmd, unsigned long payload)
 {
+	bool ok;
 	ssize_t ret;
 
+	spin_lock(&d2c_lock);
+	ok = lrpc_send(&lrpc_data_to_control, cmd, payload);
+	spin_unlock(&d2c_lock);
+	if (likely(ok)) {
+		ret = write(data_to_control_efd, &(uint64_t){ 1 }, sizeof(uint64_t));
+		WARN_ON(ret != sizeof(uint64_t));
+	}
+	return ok;
+}
+
+void proc_release(struct ref *r)
+{
 	struct proc *p = container_of(r, struct proc, ref);
-	if (!lrpc_send(&lrpc_data_to_control, CONTROL_PLANE_REMOVE_CLIENT,
-			(unsigned long) p))
+	if (!dp_clients_send_control(CONTROL_PLANE_REMOVE_CLIENT, (unsigned long)p))
 		log_err("dp_clients: failed to inform control of client removal");
-	ret = write(data_to_control_efd, &(uint64_t){ 1 }, sizeof(uint64_t));
-	WARN_ON(ret != sizeof(uint64_t));
 }
 
 /*
@@ -193,12 +200,10 @@ void dp_clients_remove_client(struct proc *p)
 			        "table in remove client");
 	}
 
-	if (!p->has_directpath) {
-		if (!p->attach_fail) {
-			do_dpdk_dma_unmap(p->region.base, p->region.len,
-				          proc_pgsize(p), p->page_paddrs);
-			dp_clients_destroy_flow_tags(p);
-		}
+	if (!p->has_directpath && !cfg.vfio_directpath) {
+		(void)dp_clients_destroy_flow_tags;
+		if (!p->attach_fail)
+			mc_client_begin_detach(p);
 	}
 
 	if (p->nr_overflows)
@@ -255,6 +260,9 @@ void dp_clients_rx_control_lrpcs(void)
 			break;
 		case DATAPLANE_REMOVE_CLIENT:
 			dp_clients_remove_client(p);
+			break;
+		case DATAPLANE_MC_RECONF_DONE:
+			mc_handle_reconf_done((struct mc_reconf_req *)payload);
 			break;
 		default:
 			log_err("dp_clients: received unrecognized command %lu", cmd);

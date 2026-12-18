@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -87,7 +88,13 @@ static size_t estimate_shm_space(void)
 	// RX queues (wb is not included)
 	q = sizeof(struct lrpc_msg) * lrpc_q_size();
 	q = align_up(q, CACHE_LINE_SIZE);
-	ret += q * maxks;
+	unsigned int mc_w = runtime_mc_workers();
+	size_t cmd_q_len = (iok.iok_info && iok.iok_info->mc_copy_forward)
+		? MAX(lrpc_q_size(), (size_t)(IOK_MC_RX_SLOTS_PER_WORKER * 2U))
+		: lrpc_q_size();
+	ret += q * maxks * mc_w;
+	if (mc_w > 1)
+		ret += align_up(sizeof(uint32_t), CACHE_LINE_SIZE) * maxks * (mc_w - 1U);
 
 	// TX packet queues
 	q = sizeof(struct lrpc_msg) * lrpc_q_size();
@@ -96,10 +103,10 @@ static size_t estimate_shm_space(void)
 	ret += q * maxks;
 
 	// TX command queues
-	q = sizeof(struct lrpc_msg) * lrpc_q_size();
+	q = sizeof(struct lrpc_msg) * cmd_q_len;
 	q = align_up(q, CACHE_LINE_SIZE);
 	q += align_up(sizeof(uint32_t), CACHE_LINE_SIZE);
-	ret += q * maxks;
+	ret += q * maxks * mc_w;
 
 	if (!cfg_directpath_external()) {
 		ret = align_up(ret, PGSIZE_2MB);
@@ -108,6 +115,12 @@ static size_t estimate_shm_space(void)
 		BUILD_ASSERT(PGSIZE_2MB % MBUF_DEFAULT_LEN == 0);
 		ret += calculate_egress_pool_size();
 		ret = align_up(ret, PGSIZE_2MB);
+
+		// Per-container private copy-forward ingress slot slice
+		if (!cfg_directpath_enabled() && iok.iok_info && iok.iok_info->mc_copy_forward) {
+			size_t rx_mc = (size_t)mc_w * IOK_MC_RX_SLOTS_PER_WORKER * IOK_MC_RX_SLOT_SIZE;
+			ret += align_up(rx_mc, PGSIZE_2MB);
+		}
 	}
 
 	// mlx5 directpath
@@ -151,6 +164,14 @@ void *iok_shm_alloc(size_t size, size_t alignment, shmptr_t *shm_out)
 		r->base = mmap(NULL, r->len, PROT_READ|PROT_WRITE, MAP_SHARED, iok.mem_fd, 0);
 		if (r->base == MAP_FAILED)
 			panic("failed to map shared memory (requested %lu bytes)", r->len);
+#ifdef SYS_mbind
+		if (iok.iok_info && iok.iok_info->mc_numa_node >= 0 && iok.iok_info->mc_numa_node < 64) {
+			unsigned long nmask = 1UL << iok.iok_info->mc_numa_node;
+			/* MPOL_BIND (2), fallback to MPOL_PREFERRED (1) if target node is tight */
+			if (syscall(SYS_mbind, r->base, r->len, 2, &nmask, 64UL, 0UL) != 0)
+				syscall(SYS_mbind, r->base, r->len, 1, &nmask, 64UL, 0UL);
+		}
+#endif
 		touch_mapping(r->base, r->len, shm_page_size());
 		log_info("shm: using %lu bytes", r->len);
 	}
@@ -254,8 +275,13 @@ int ioqueues_init(void)
 		}
 	}
 
-	if (!cfg_directpath_external()) {
-		/* map ingress memory */
+	unsigned int mc_w = runtime_mc_workers();
+	size_t cmd_q_len = (iok.iok_info && iok.iok_info->mc_copy_forward)
+		? MAX(lrpc_q_size(), (size_t)(IOK_MC_RX_SLOTS_PER_WORKER * 2U))
+		: lrpc_q_size();
+
+	if (!cfg_directpath_external() && (!iok.iok_info || !iok.iok_info->mc_copy_forward)) {
+		/* map legacy shared ingress memory */
 		netcfg.rx_region.base =
 		    mem_map_shm_rdonly(INGRESS_MBUF_SHM_KEY, NULL, INGRESS_MBUF_SHM_SIZE,
 				PGSIZE_4KB);
@@ -279,14 +305,17 @@ int ioqueues_init(void)
 		iok_shm_alloc(sizeof(struct q_ptrs), CACHE_LINE_SIZE, &ts->q_ptrs);
 	}
 
+	__atomic_store_n(&runtime_info->rx_poll_worker_mask, 1ULL, __ATOMIC_RELEASE);
+
 	/* then allocate lrpc rings */
 	for (i = 0; i < maxks; i++) {
 		ts = &iok.threads[i];
-		ioqueue_alloc(&ts->rxq, lrpc_q_size(), false);
+		for (unsigned int w = 0; w < mc_w; w++) {
+			ioqueue_alloc(&ts->rxq[w], lrpc_q_size(), w > 0);
+			ioqueue_alloc(&ts->txcmdq[w], cmd_q_len, true);
+		}
 		ioqueue_alloc(&ts->txpktq, lrpc_q_size(), true);
-		ioqueue_alloc(&ts->txcmdq, lrpc_q_size(), true);
-
-		ts->rxq.wb = ts->q_ptrs;
+		ts->rxq[0].wb = ts->q_ptrs;
 	}
 
 	/* don't allocate buffer space, iokernel will provide */
@@ -299,6 +328,11 @@ int ioqueues_init(void)
 	if (cfg_directpath_enabled()) {
 		iok.rx_len = directpath_rx_buf_pool_sz(maxks);
 		iok.rx_buf = iok_shm_alloc(iok.rx_len, PGSIZE_2MB, NULL);
+	} else if (iok.iok_info && iok.iok_info->mc_copy_forward) {
+		iok.rx_len = (size_t)mc_w * IOK_MC_RX_SLOTS_PER_WORKER * IOK_MC_RX_SLOT_SIZE;
+		iok.rx_buf = iok_shm_alloc(iok.rx_len, PGSIZE_2MB, NULL);
+		netcfg.rx_region.base = iok.rx_buf;
+		netcfg.rx_region.len = iok.rx_len;
 	}
 
 	return 0;
@@ -306,8 +340,11 @@ int ioqueues_init(void)
 
 static void ioqueues_shm_cleanup(void)
 {
+	bool rx_is_subslice = iok.iok_info && iok.iok_info->mc_copy_forward &&
+			      !cfg_directpath_external() && !cfg_directpath_enabled();
 	mem_unmap_shm(netcfg.tx_region.base);
-	mem_unmap_shm(netcfg.rx_region.base);
+	if (!rx_is_subslice && netcfg.rx_region.base)
+		mem_unmap_shm(netcfg.rx_region.base);
 }
 
 #ifdef DIRECTPATH
@@ -383,6 +420,12 @@ int ioqueues_register_iokernel(void)
 	hdr->sched_cfg.preferred_socket = preferred_socket;
 	hdr->sched_cfg.quantum_us = cfg_quantum_us;
 	hdr->thread_specs = ptr_to_shmptr(r, iok.threads, sizeof(*iok.threads) * maxks);
+	hdr->mc_worker_slots = runtime_mc_workers();
+	if (!cfg_directpath_external() && !cfg_directpath_enabled() &&
+	    iok.iok_info && iok.iok_info->mc_copy_forward) {
+		hdr->ingress_buf = ptr_to_shmptr(r, iok.rx_buf, iok.rx_len);
+		hdr->ingress_buf_len = iok.rx_len;
+	}
 
 	/* register with iokernel */
 
@@ -423,13 +466,15 @@ int ioqueues_init_thread(void)
 
 	struct thread_spec *ts = &iok.threads[this_thread_id()];
 
-	ret = shm_init_lrpc_in(r, &ts->rxq, &myk()->rxq);
-	BUG_ON(ret);
+	unsigned int mc_w = runtime_mc_workers();
+	for (unsigned int w = 0; w < mc_w; w++) {
+		ret = shm_init_lrpc_in(r, &ts->rxq[w], &myk()->rxq[w]);
+		BUG_ON(ret);
+		ret = shm_init_lrpc_out(r, &ts->txcmdq[w], &myk()->txcmdq[w]);
+		BUG_ON(ret);
+	}
 
 	ret = shm_init_lrpc_out(r, &ts->txpktq, &myk()->txpktq);
-	BUG_ON(ret);
-
-	ret = shm_init_lrpc_out(r, &ts->txcmdq, &myk()->txcmdq);
 	BUG_ON(ret);
 
 	myk()->q_ptrs = (struct q_ptrs *) shmptr_to_ptr(r, ts->q_ptrs,

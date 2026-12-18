@@ -30,6 +30,7 @@
 
 #include "hw_timestamp.h"
 #include "defs.h"
+#include "mc.h"
 #include "sched.h"
 
 #define EPOLL_CONTROLFD_COOKIE 0
@@ -271,23 +272,34 @@ static struct proc *control_create_proc(int mem_fd, size_t len,
 			p->vfio_directpath_rmp = true;
 	}
 
+	unsigned int w_slots = (cfg.vfio_directpath || p->has_vfio_directpath) ? 1U : hdr.mc_worker_slots;
+	if (w_slots == 0 || w_slots > IOK_MC_MAX_WORKERS) {
+		log_err("control: invalid mc_worker_slots %u from pid %d", w_slots, pid);
+		goto fail;
+	}
+	p->mc_worker_slots = w_slots;
+	p->ingress_buf_shm = hdr.ingress_buf;
+	p->ingress_buf_len = hdr.ingress_buf_len;
+
 	/* initialize the threads */
 	for (i = 0; i < hdr.thread_count; i++) {
 		struct thread *th = &p->threads[i];
 		struct thread_spec *s = &threads[i];
 
-		/* attach the RX queue */
-		ret = shm_init_lrpc_out(&reg, &s->rxq, &th->rxq);
-		if (ret)
-			goto fail;
+		for (unsigned int w = 0; w < w_slots; w++) {
+			/* attach per-worker RX queue */
+			ret = shm_init_lrpc_out(&reg, &s->rxq[w], &th->rxq[w]);
+			if (ret)
+				goto fail;
+			/* attach per-worker TX command queue */
+			ret = shm_init_lrpc_in(&reg, &s->txcmdq[w], &th->txcmdq[w]);
+			if (ret)
+				goto fail;
+			th->rxq_busy_since[w] = UINT64_MAX;
+		}
 
 		/* attach the TX packet queue */
 		ret = shm_init_lrpc_in(&reg, &s->txpktq, &th->txpktq);
-		if (ret)
-			goto fail;
-
-		/* attach the TX command queue */
-		ret = shm_init_lrpc_in(&reg, &s->txcmdq, &th->txcmdq);
 		if (ret)
 			goto fail;
 
@@ -323,14 +335,31 @@ static struct proc *control_create_proc(int mem_fd, size_t len,
 		ret = control_setup_proc_dataplane(p);
 		if (ret)
 			goto fail;
+		if (!p->has_directpath) {
+			ret = do_dpdk_dma_map(p->region.base, p->region.len,
+					      proc_pgsize(p), p->page_paddrs);
+			if (ret < 0) {
+				log_err("control: failed to dma map pid %d", pid);
+				goto fail;
+			}
+			p->dma_mapped = true;
+			ret = mc_proc_init(p);
+			if (ret < 0)
+				goto fail;
+		}
 	}
 
 	free(threads);
 	return p;
 
 fail:
-	if (p)
+	if (p) {
+		mc_proc_destroy(p);
+		if (p->dma_mapped)
+			do_dpdk_dma_unmap(p->region.base, p->region.len,
+					  proc_pgsize(p), p->page_paddrs);
 		free(p->overflow_queue);
+	}
 	free(threads);
 	free(p);
 	if (reg.base)
@@ -340,8 +369,19 @@ fail:
 	return NULL;
 }
 
+bool control_send_dataplane(uint64_t cmd, unsigned long payload)
+{
+	return lrpc_send(&lrpc_control_to_data, cmd, payload);
+}
+
 static void control_destroy_proc(struct proc *p)
 {
+	mc_proc_destroy(p);
+	if (p->dma_mapped) {
+		do_dpdk_dma_unmap(p->region.base, p->region.len,
+				  proc_pgsize(p), p->page_paddrs);
+		p->dma_mapped = false;
+	}
 	if (p->has_vfio_directpath)
 		release_directpath_ctx(p);
 
@@ -398,6 +438,12 @@ static void control_add_client(void)
 		goto fail;
 	}
 
+	p->uniqid = bitmap_find_next_cleared(uniq_ids, IOKERNEL_MAX_PROC, 0);
+	BUG_ON(p->uniqid == IOKERNEL_MAX_PROC);
+	bitmap_set(uniq_ids, p->uniqid);
+	nr_clients++;
+	p->control_fd = fd;
+
 	if (p->has_vfio_directpath) {
 		ret = control_setup_directpath(p, fd);
 		if (ret) {
@@ -418,12 +464,6 @@ static void control_add_client(void)
 				ucred.pid);
 		goto fail_efd;
 	}
-
-	p->uniqid = bitmap_find_next_cleared(uniq_ids, IOKERNEL_MAX_PROC, 0);
-	BUG_ON(p->uniqid == IOKERNEL_MAX_PROC);
-	bitmap_set(uniq_ids, p->uniqid);
-	nr_clients++;
-	p->control_fd = fd;
 	return;
 
 fail_efd:
@@ -468,34 +508,51 @@ static void control_loop(void)
 
 	pthread_barrier_wait(&init_barrier);
 
-	while (1) {
-		ret = epoll_wait(epoll_fd, &ev, 1, -1);
-		while (ret == -1 && errno == EINTR)
-			ret = epoll_wait(epoll_fd, &ev, 1, -1);
+	uint64_t last_age_tsc = rdtsc();
 
-		if (ret != 1) {
+	while (1) {
+		ret = epoll_wait(epoll_fd, &ev, 1, 500);
+		while (ret == -1 && errno == EINTR)
+			ret = epoll_wait(epoll_fd, &ev, 1, 500);
+
+		if (ret < 0) {
 			log_err("control: epoll_wait got %d (errno %d)", ret, errno);
 			exit(1);
 		}
 
-		if (ev.data.u64 == EPOLL_EFD_COOKIE) {
-			/* do nothing */
-		} else if (ev.data.fd == EPOLL_CONTROLFD_COOKIE) {
-			/* accept a new connection */
-			control_add_client();
-		} else {
-			p = (struct proc *)ev.data.ptr;
-			control_instruct_dataplane_to_remove_client(p);
+		if (ret == 1) {
+			if (ev.data.u64 == EPOLL_EFD_COOKIE) {
+				/* wakeup for dataplane/worker async requests */
+			} else if (ev.data.fd == EPOLL_CONTROLFD_COOKIE) {
+				/* accept a new connection */
+				control_add_client();
+			} else {
+				p = (struct proc *)ev.data.ptr;
+				control_instruct_dataplane_to_remove_client(p);
+			}
 		}
 
 		do {
 			while (lrpc_recv(&lrpc_data_to_control, &cmd, &payload)) {
-				p = (struct proc *) payload;
-				assert(cmd == CONTROL_PLANE_REMOVE_CLIENT);
-				/* it is now safe to remove data structures for this client */
-				control_remove_client(p);
+				if (cmd == CONTROL_PLANE_REMOVE_CLIENT) {
+					control_remove_client((struct proc *)payload);
+				} else if (cmd == CONTROL_PLANE_MC_RECONF) {
+					mc_control_handle_reconf((struct mc_reconf_req *)payload);
+				} else {
+					log_err("control: unknown dataplane cmd %lu", cmd);
+				}
 			}
+			if (!cfg.vfio_directpath)
+				mc_control_drain_hotflows();
 		} while (read(data_to_control_efd, &efdval, sizeof(efdval)) == sizeof(efdval));
+
+		if (!cfg.vfio_directpath) {
+			uint64_t now_tsc = rdtsc();
+			if (ret == 0 || now_tsc - last_age_tsc >= 500000ULL * cycles_per_us) {
+				last_age_tsc = now_tsc;
+				mc_control_age_hotflows();
+			}
+		}
 	}
 }
 
@@ -612,7 +669,8 @@ int control_init(void)
 	int sfd, ret;
 	void *shbuf;
 
-	if (!cfg.vfio_directpath) {
+	/* In copy-forward multi-core mode, RX mbufs stay private inside iokernel. */
+	if (false && !cfg.vfio_directpath) {
 		shbuf = mem_map_shm(INGRESS_MBUF_SHM_KEY, NULL, INGRESS_MBUF_SHM_SIZE,
 				cfg.no_hugepages ? PGSIZE_4KB : PGSIZE_2MB, true);
 		if (shbuf == MAP_FAILED) {

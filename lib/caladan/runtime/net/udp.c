@@ -73,6 +73,7 @@ struct udpconn {
 
 	struct kref		ref;
 	struct flow_registration		flow;
+
 };
 
 /* handles ingress packets for UDP sockets */
@@ -124,9 +125,77 @@ static void udp_conn_err(struct trans_entry *e, int err)
 
 }
 
+/* batch ingress handler: enqueue up to @nr packets under a single inq_lock */
+static void udp_conn_recv_batch(struct trans_entry *e, struct mbuf **ms, unsigned int nr)
+{
+	udpconn_t *c = container_of(e, udpconn_t, e);
+	struct mbuf *good[64];
+	thread_t *wake_ths[64];
+	unsigned int ng = 0, take = 0, n_wake = 0;
+
+	for (unsigned int i = 0; i < nr; i++) {
+		if (unlikely(!mbuf_pull_hdr_or_null(ms[i], sizeof(struct udp_hdr)))) {
+			mbuf_free(ms[i]);
+			continue;
+		}
+		good[ng++] = ms[i];
+	}
+	if (unlikely(ng == 0))
+		return;
+
+	/* Under MC copy-forward, warm large payloads (>512B) into the local CCX
+	 * across all softirq kthreads in parallel before taking inq_lock. */
+	if (iok.iok_info && iok.iok_info->mc_copy_forward &&
+	    mbuf_length(good[0]) > 512 && ACCESS_ONCE(c->inq_len) < c->inq_cap) {
+		uint64_t acc = 0;
+		for (unsigned int i = 0; i < ng; i++) {
+			const unsigned char *d = (const unsigned char *)mbuf_data(good[i]);
+			size_t l = mbuf_length(good[i]);
+			if (likely(l > 64)) {
+				for (size_t off = 64; off < l; off += 64)
+					acc += d[off];
+				acc += d[l - 1];
+			}
+		}
+		asm volatile("" : "+r"(acc));
+	}
+
+	if (unlikely(ACCESS_ONCE(c->inq_len) >= c->inq_cap &&
+		     waitq_empty(&c->inq_wq))) {
+		for (unsigned int i = 0; i < ng; i++)
+			mbuf_drop(good[i]);
+		return;
+	}
+
+	spin_lock_np(&c->inq_lock);
+	if (likely(!c->inq_err && !c->shutdown && c->inq_len < c->inq_cap)) {
+		unsigned int avail = (unsigned int)(c->inq_cap - c->inq_len);
+		take = MIN(ng, avail);
+		bool was_empty = (c->inq_len == 0);
+		for (unsigned int i = 0; i < take; i++)
+			mbufq_push_tail(&c->inq, good[i]);
+		c->inq_len += (int)take;
+		if (was_empty)
+			poll_set(&c->poll_src, POLLIN);
+		/* Match native 1-packet-1-wakeup semantics: wake up to @take live waiters */
+		while (n_wake < take && !waitq_empty(&c->inq_wq)) {
+			thread_t *th = waitq_signal(&c->inq_wq, &c->inq_lock);
+			if (likely(th != NULL))
+				wake_ths[n_wake++] = th;
+		}
+	}
+	spin_unlock_np(&c->inq_lock);
+
+	for (unsigned int i = 0; i < n_wake; i++)
+		waitq_signal_finish(wake_ths[i]);
+	for (unsigned int i = take; i < ng; i++)
+		mbuf_drop(good[i]);
+}
+
 /* operations for UDP sockets */
 static const struct trans_ops udp_conn_ops = {
 	.recv = udp_conn_recv,
+	.recv_batch = udp_conn_recv_batch,
 	.err = udp_conn_err,
 };
 
@@ -154,6 +223,7 @@ static void udp_init_conn(udpconn_t *c)
 
 	c->poll_src.set_fn = NULL;
 	c->poll_src.clear_fn = NULL;
+
 }
 
 static void udp_finish_release_conn(struct rcu_head *h)
@@ -360,16 +430,27 @@ ssize_t udp_read_from2(udpconn_t *c, void *buf, size_t len,
 		return -c->inq_err;
 	}
 
+	struct mbuf *nxt = NULL;
 	if (likely(!peek)) {
-		/* pop an mbuf and deliver the payload */
+		/* pop an mbuf and prefetch next queued payload to hide cross-CCX latency */
 		m = mbufq_pop_head(&c->inq);
 		if (--c->inq_len == 0 && !c->shutdown)
 			poll_clear(&c->poll_src, POLLIN);
+		else
+			nxt = mbufq_peak_head(&c->inq);
 		spin_unlock_np(&c->inq_lock);
 	} else {
 		m = mbufq_peak_head(&c->inq);
 	}
 
+	if (likely(nxt != NULL)) {
+		const char *nd = (const char *)mbuf_data(nxt);
+		__builtin_prefetch(nxt, 0, 3);
+		__builtin_prefetch(nd, 0, 3);
+		__builtin_prefetch(nd + 128, 0, 3);
+		__builtin_prefetch(nd + 256, 0, 3);
+		__builtin_prefetch(nd + 384, 0, 3);
+	}
 	ret = MIN(len, mbuf_length(m));
 	memcpy(buf, mbuf_data(m), ret);
 	if (raddr) {

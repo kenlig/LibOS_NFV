@@ -45,6 +45,122 @@ static inline uint32_t trans_hash_5tuple(uint8_t proto, struct netaddr laddr,
 static DEFINE_SPINLOCK(trans_lock);
 static struct rcu_hlist_head trans_tbl[TRANS_TBL_SIZE];
 static struct list_head used_ports[PORT_USAGE_TBL_SIZE];
+static uint16_t udp_slot_ref[NCPU];
+
+/* O(1) RCU-protected flat cache for UDP 3-tuple / SO_REUSEPORT socket lookup */
+struct udp_rp_snap {
+	struct rcu_head		rcu;
+	uint32_t		laddr_ip;
+	uint16_t		port;
+	uint16_t		count;
+	struct trans_entry	*entries[];
+};
+
+static struct udp_rp_snap *udp_rp_cache[IOK_MC_UDP_HINT_SIZE];
+static uint32_t udp_5tuple_cnt;
+
+static void udp_rp_snap_free(struct rcu_head *h)
+{
+	struct udp_rp_snap *s = container_of(h, struct udp_rp_snap, rcu);
+	sfree(s);
+}
+
+static void udp_rp_cache_rebuild(uint16_t port)
+{
+	struct trans_entry *found[NCPU];
+	uint16_t n = 0;
+	uint32_t first_ip = 0;
+	bool mixed_ip = false;
+	struct rcu_hlist_node *node;
+	struct trans_entry *pos;
+
+	assert_spin_lock_held(&trans_lock);
+	if (port == 0)
+		return;
+
+	/* Scan both specific local IP (netcfg.addr) and INADDR_ANY (0) buckets */
+	struct netaddr addrs[2] = {
+		{ .ip = netcfg.addr, .port = port },
+		{ .ip = 0, .port = port },
+	};
+	for (int a = 0; a < 2; a++) {
+		if (a == 1 && addrs[0].ip == 0)
+			break;
+		uint32_t h = trans_hash_3tuple(IPPROTO_UDP, addrs[a]);
+		rcu_hlist_for_each(&trans_tbl[h % TRANS_TBL_SIZE], node, true) {
+			pos = rcu_hlist_entry(node, struct trans_entry, link);
+			if (pos->match != TRANS_MATCH_3TUPLE ||
+			    pos->proto != IPPROTO_UDP ||
+			    pos->laddr.port != port ||
+			    pos->laddr.ip != addrs[a].ip)
+				continue;
+			if (n == 0)
+				first_ip = pos->laddr.ip;
+			else if (pos->laddr.ip != first_ip)
+				mixed_ip = true;
+			if (n < NCPU)
+				found[n++] = pos;
+		}
+	}
+
+	uint32_t slot = port & IOK_MC_UDP_HINT_MASK;
+	struct udp_rp_snap *old = udp_rp_cache[slot];
+	/* Do not overwrite another port sharing this slot if current port became empty */
+	if (n == 0) {
+		if (old && old->port == port) {
+			store_release(&udp_rp_cache[slot], NULL);
+			rcu_free(&old->rcu, udp_rp_snap_free);
+		}
+		return;
+	}
+	if (mixed_ip) {
+		if (old && old->port == port) {
+			store_release(&udp_rp_cache[slot], NULL);
+			rcu_free(&old->rcu, udp_rp_snap_free);
+		}
+		return;
+	}
+
+	struct udp_rp_snap *ns = smalloc(sizeof(*ns) + n * sizeof(ns->entries[0]));
+	if (!ns)
+		return;
+	ns->laddr_ip = first_ip;
+	ns->port = port;
+	ns->count = n;
+	for (uint16_t i = 0; i < n; i++)
+		ns->entries[i] = found[i];
+	store_release(&udp_rp_cache[slot], ns);
+	if (old)
+		rcu_free(&old->rcu, udp_rp_snap_free);
+}
+
+static uint8_t udp_affinity_alloc_slot(void)
+{
+	uint32_t nks = maxks ? maxks : 1U;
+	if (nks > NCPU)
+		nks = NCPU;
+	if (nks > 254U)
+		nks = 254U;
+	uint32_t best = 0;
+	uint16_t best_ref = udp_slot_ref[0];
+	for (uint32_t i = 1; i < nks; i++) {
+		if (udp_slot_ref[i] < best_ref) {
+			best_ref = udp_slot_ref[i];
+			best = i;
+		}
+	}
+	udp_slot_ref[best]++;
+	return (uint8_t)best;
+}
+
+static void udp_affinity_release_slot(struct lport_entry *tok)
+{
+	if (tok->affinity_slot != IOK_MC_UDP_HINT_NO_KT) {
+		if (tok->affinity_slot < NCPU && udp_slot_ref[tok->affinity_slot] > 0)
+			udp_slot_ref[tok->affinity_slot]--;
+		tok->affinity_slot = IOK_MC_UDP_HINT_NO_KT;
+	}
+}
 
 struct netaddr get_netaddr(bind_token_t *token)
 {
@@ -86,6 +202,7 @@ static struct lport_entry *lport_lookup(uint8_t proto, struct netaddr laddr,
 	pos->laddr = laddr;
 	pos->nr_active_entries = 0;
 	pos->nr_reserved_entries = 0;
+	pos->affinity_slot = IOK_MC_UDP_HINT_NO_KT;
 	pos->reuse_port = false;
 	list_add(&used_ports[hash], &pos->link);
 
@@ -235,8 +352,27 @@ int __trans_table_add(struct trans_entry *e, bind_token_t *token)
 	token->nr_active_entries++;
 	e->bind_token = token;
 	e->reuse_port = token->reuse_port;
+	if (e->proto == IPPROTO_UDP) {
+		runtime_udp_sockets_delta(1);
+		if (token->nr_active_entries == 1) {
+			uint8_t slot = udp_affinity_alloc_slot();
+			token->affinity_slot = slot;
+			runtime_udp_hint_update_count(e->laddr.port, 1, slot);
+		} else {
+			udp_affinity_release_slot(token);
+			runtime_udp_hint_update_count(e->laddr.port,
+						      token->nr_active_entries,
+						      IOK_MC_UDP_HINT_NO_KT);
+		}
+	}
 
 	rcu_hlist_add_head(&trans_tbl[idx], &e->link);
+	if (e->proto == IPPROTO_UDP) {
+		if (e->match == TRANS_MATCH_5TUPLE)
+			__atomic_fetch_add(&udp_5tuple_cnt, 1U, __ATOMIC_RELEASE);
+		else
+			udp_rp_cache_rebuild(e->laddr.port);
+	}
 	ret = 0;
 
 out:
@@ -292,9 +428,32 @@ void trans_table_remove(struct trans_entry *e)
 
 	spin_lock_np(&trans_lock);
 	rcu_hlist_del(&e->link);
+	if (e->proto == IPPROTO_UDP) {
+		if (e->match == TRANS_MATCH_5TUPLE)
+			__atomic_fetch_sub(&udp_5tuple_cnt, 1U, __ATOMIC_RELEASE);
+		else
+			udp_rp_cache_rebuild(e->laddr.port);
+	}
 	assert(bind_token->nr_active_entries > 0);
 
-	if (--bind_token->nr_active_entries == 0 &&
+	--bind_token->nr_active_entries;
+	if (e->proto == IPPROTO_UDP) {
+		runtime_udp_sockets_delta(-1);
+		if (bind_token->nr_active_entries == 0) {
+			udp_affinity_release_slot(bind_token);
+			runtime_udp_hint_update_count(e->laddr.port, 0,
+						      IOK_MC_UDP_HINT_NO_KT);
+		} else if (bind_token->nr_active_entries == 1) {
+			uint8_t slot = udp_affinity_alloc_slot();
+			bind_token->affinity_slot = slot;
+			runtime_udp_hint_update_count(e->laddr.port, 1, slot);
+		} else {
+			runtime_udp_hint_update_count(e->laddr.port,
+						      bind_token->nr_active_entries,
+						      IOK_MC_UDP_HINT_NO_KT);
+		}
+	}
+	if (bind_token->nr_active_entries == 0 &&
 	    !bind_token->nr_reserved_entries) {
 		list_del(&bind_token->link);
 		spin_unlock_np(&trans_lock);
@@ -367,6 +526,21 @@ static struct trans_entry *trans_lookup(struct mbuf *m, bool reverse)
 	if (unlikely(reverse))
 		swapvars(laddr, raddr);
 
+	/* O(1) fast path for unconnected UDP 3-tuple / SO_REUSEPORT lookup */
+	if (likely(!reverse && iphdr->proto == IPPROTO_UDP &&
+		   __atomic_load_n(&udp_5tuple_cnt, __ATOMIC_ACQUIRE) == 0U)) {
+		struct udp_rp_snap *snap =
+			load_acquire(&udp_rp_cache[laddr.port & IOK_MC_UDP_HINT_MASK]);
+		if (likely(snap && snap->port == laddr.port &&
+			   (snap->laddr_ip == laddr.ip || snap->laddr_ip == 0U))) {
+			if (snap->count == 1U)
+				return snap->entries[0];
+			uint32_t rph = iok_mc_reuseport_hash(raddr.ip, raddr.port,
+							     laddr.ip, laddr.port);
+			return snap->entries[rph % snap->count];
+		}
+	}
+
 	/* attempt to find a 5-tuple match */
 	hash = trans_hash_5tuple(iphdr->proto, laddr, raddr);
 	rcu_hlist_for_each(&trans_tbl[hash % TRANS_TBL_SIZE], node, false) {
@@ -381,6 +555,7 @@ static struct trans_entry *trans_lookup(struct mbuf *m, bool reverse)
 	}
 
 	/* attempt to find a 3-tuple match */
+	uint32_t orig_dip = laddr.ip;
 	nmatches = trans_lookup_3tuple(laddr, iphdr->proto, matches, NCPU);
 	if (!nmatches) {
 		laddr.ip = 0; // Check for INADDR_ANY
@@ -392,8 +567,10 @@ static struct trans_entry *trans_lookup(struct mbuf *m, bool reverse)
 	if (nmatches == 1)
 		return matches[0];
 
-	// TODO(jsf): better socket selection function here?
-	return matches[this_thread_id() % nmatches];
+	/* Deterministic 4-tuple hash aligned with IOKernel MC SO_REUSEPORT steering
+	 * (immune to softirq work-stealing starvation and preserves batching). */
+	uint32_t rph = iok_mc_reuseport_hash(raddr.ip, raddr.port, orig_dip, laddr.port);
+	return matches[rph % nmatches];
 }
 
 /**
@@ -420,6 +597,60 @@ void net_rx_trans(struct mbuf *m)
 	}
 
 	e->ops->recv(e, m);
+	rcu_read_unlock();
+}
+
+void net_rx_trans_batch(struct mbuf **ms, unsigned int nr)
+{
+	struct trans_entry *cur_e = NULL;
+	struct mbuf *run[64];
+	unsigned int nrun = 0;
+
+	rcu_read_lock();
+	for (unsigned int i = 0; i < nr; i++) {
+		struct mbuf *m = ms[i];
+		if (i + 4 < nr)
+			prefetch(ms[i + 4]->data);
+		mbuf_mark_transport_offset(m);
+		struct trans_entry *e = trans_lookup(m, false);
+		if (unlikely(!e)) {
+			const struct ip_hdr *iphdr = mbuf_network_hdr(m, *iphdr);
+			if (iphdr->proto == IPPROTO_TCP) {
+				if (nrun) {
+					cur_e->ops->recv_batch(cur_e, run, nrun);
+					nrun = 0;
+					cur_e = NULL;
+				}
+				rcu_read_unlock();
+				tcp_rx_closed(m);
+				mbuf_free(m);
+				rcu_read_lock();
+				continue;
+			}
+			mbuf_free(m);
+			continue;
+		}
+		if (likely(e->ops->recv_batch != NULL)) {
+			if (e == cur_e && nrun < 64) {
+				run[nrun++] = m;
+			} else {
+				if (nrun)
+					cur_e->ops->recv_batch(cur_e, run, nrun);
+				cur_e = e;
+				run[0] = m;
+				nrun = 1;
+			}
+		} else {
+			if (nrun) {
+				cur_e->ops->recv_batch(cur_e, run, nrun);
+				nrun = 0;
+				cur_e = NULL;
+			}
+			e->ops->recv(e, m);
+		}
+	}
+	if (nrun)
+		cur_e->ops->recv_batch(cur_e, run, nrun);
 	rcu_read_unlock();
 }
 

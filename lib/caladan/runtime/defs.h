@@ -207,6 +207,62 @@ extern struct iokernel_control iok;
 extern void *iok_shm_alloc(size_t size, size_t alignment, shmptr_t *shm_out);
 extern struct runtime_info *runtime_info;
 
+static inline unsigned int runtime_mc_workers(void)
+{
+	if (unlikely(!iok.iok_info || iok.iok_info->mc_max_workers == 0))
+		return 1U;
+	if (unlikely(iok.iok_info->mc_max_workers > IOK_MC_MAX_WORKERS))
+		return IOK_MC_MAX_WORKERS;
+	return iok.iok_info->mc_max_workers;
+}
+
+static inline uint64_t runtime_rx_poll_mask(void)
+{
+	if (unlikely(!runtime_info))
+		return 1ULL;
+	return __atomic_load_n(&runtime_info->rx_poll_worker_mask, __ATOMIC_ACQUIRE);
+}
+
+static inline void runtime_udp_sockets_delta(int delta)
+{
+	if (unlikely(!runtime_info))
+		return;
+	if (delta > 0)
+		__atomic_fetch_add(&runtime_info->udp_active_sockets, (uint32_t)delta, __ATOMIC_RELEASE);
+	else if (delta < 0)
+		__atomic_fetch_sub(&runtime_info->udp_active_sockets, (uint32_t)(-delta), __ATOMIC_RELEASE);
+}
+
+static inline void runtime_udp_hint_update_count(uint16_t port, size_t nr, uint8_t kt)
+{
+	if (unlikely(!runtime_info || port == 0))
+		return;
+	uint32_t *slot = &runtime_info->udp_port_hints[port & IOK_MC_UDP_HINT_MASK];
+	uint32_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+	if (nr == 0) {
+		if (IOK_MC_UDP_HINT_PORT(cur) == port)
+			__atomic_store_n(slot, 0U, __ATOMIC_RELEASE);
+		return;
+	}
+	uint8_t n8 = (nr > 255U) ? 255U : (uint8_t)nr;
+	__atomic_store_n(slot, IOK_MC_UDP_HINT_PACK(port, n8, kt), __ATOMIC_RELEASE);
+}
+
+static inline void runtime_udp_hint_set_kt(uint16_t port, uint8_t kt)
+{
+	if (unlikely(!runtime_info || port == 0))
+		return;
+	uint32_t *slot = &runtime_info->udp_port_hints[port & IOK_MC_UDP_HINT_MASK];
+	uint32_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+	if (IOK_MC_UDP_HINT_PORT(cur) != port || IOK_MC_UDP_HINT_NR(cur) != 1U)
+		return;
+	if (IOK_MC_UDP_HINT_KT(cur) == kt)
+		return;
+	uint32_t next = IOK_MC_UDP_HINT_PACK(port, 1U, kt);
+	__atomic_compare_exchange_n(slot, &cur, next, false,
+				    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 /*
  * Direct hardware queue support
  */
@@ -324,53 +380,59 @@ struct timer_idx {
 	struct timer_entry	*e;
 };
 
+struct kthread;
+
+struct iok_softirq_arg {
+	struct kthread		*k;
+	uint16_t		worker_id;
+};
+
 struct kthread {
 	/* 1st cache-line */
-	spinlock_t		lock;
+	spinlock_t		lock __aligned(CACHE_LINE_SIZE);
 	uint32_t		pad0;
 	uint32_t		rq_head;
 	uint32_t		rq_tail;
 	struct list_head	rq_overflow;
-	struct lrpc_chan_in	rxq;
 	pid_t			tid;
 	bool			parked;
+	struct lrpc_chan_in	rxq[IOK_MC_MAX_WORKERS] __aligned(CACHE_LINE_SIZE);
 
-	/* 2nd cache-line */
-	struct q_ptrs		*q_ptrs;
+	/* metadata cache-line */
+	struct q_ptrs		*q_ptrs __aligned(CACHE_LINE_SIZE);
 	struct mbufq		txpktq_overflow;
 	struct mbufq		txcmdq_overflow;
 	unsigned int		rcu_gen;
 	unsigned int		curr_cpu;
-	unsigned long		pad1[2];
 
-	/* 3rd cache-line */
-	struct lrpc_chan_out	txpktq;
-	struct lrpc_chan_out	txcmdq;
+	/* egress queues */
+	struct lrpc_chan_out	txpktq __aligned(CACHE_LINE_SIZE);
+	struct lrpc_chan_out	txcmdq[IOK_MC_MAX_WORKERS] __aligned(CACHE_LINE_SIZE);
 
-	/* 4th-7th cache-line */
-	thread_t		*rq[RUNTIME_RQ_SIZE];
+	/* runqueue */
+	thread_t		*rq[RUNTIME_RQ_SIZE] __aligned(CACHE_LINE_SIZE);
 
-	/* 8th cache-line */
-	spinlock_t		timer_lock;
+	/* timer & per-worker softirq control */
+	spinlock_t		timer_lock __aligned(CACHE_LINE_SIZE);
 	unsigned int		timern;
 	struct timer_idx	*timers;
-	thread_t		*iokernel_softirq;
 	thread_t		*timer_softirq;
 	thread_t		*storage_softirq;
-	bool			iokernel_busy;
 	bool			timer_busy;
 	bool			storage_busy;
-	bool			pad2[5];
+	bool			iokernel_busy[IOK_MC_MAX_WORKERS];
 	uint64_t		next_timer_tsc;
 	uint64_t		last_softirq_tsc;
+	thread_t		*iokernel_softirq[IOK_MC_MAX_WORKERS];
+	struct iok_softirq_arg	iok_softirq_args[IOK_MC_MAX_WORKERS];
 
 #ifdef DIRECT_STORAGE
-	/* 9th cache-line, storage nvme queues */
-	struct storage_q	storage_q;
+	/* storage nvme queues */
+	struct storage_q	storage_q __aligned(CACHE_LINE_SIZE);
 #endif
 
-	/* 10th cache-line, statistics counters */
-	uint64_t		stats[STAT_NR];
+	/* statistics counters */
+	uint64_t		stats[STAT_NR] __aligned(CACHE_LINE_SIZE);
 } __aligned(CACHE_LINE_SIZE * 2);
 
 /* compile-time verification of cache-line alignment */

@@ -36,7 +36,7 @@ static int commands_drain_queue(struct thread *t, struct rte_mbuf **bufs, int n,
 		union txcmdq_cmd cmd;
 		unsigned long payload;
 
-		if (!lrpc_recv(&t->txcmdq, &cmd.lrpc_cmd, &payload))
+		if (!lrpc_recv(&t->txcmdq[0], &cmd.lrpc_cmd, &payload))
 			break;
 
 		switch (cmd.txcmd) {
@@ -93,7 +93,7 @@ bool commands_rx(void)
 			break;
 
 		if (unlikely(!t->active)) {
-			if (!lrpc_empty(&t->txcmdq))
+			if (!lrpc_empty(&t->txcmdq[0]))
 				continue;
 			if (lrpc_empty(&t->txpktq) || t->p->kill)
 				unpoll_thread(t);

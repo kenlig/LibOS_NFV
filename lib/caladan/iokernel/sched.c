@@ -16,7 +16,32 @@
 #include <iokernel/queue.h>
 
 #include "defs.h"
+#include "mc.h"
 #include "sched.h"
+
+DEFINE_BITMAP(sched_worker_cores, NCPU);
+
+void sched_rebuild_cores_tbl(void)
+{
+	int i;
+
+	sched_cores_nr = 0;
+	bitmap_for_each_set(sched_allowed_cores, NCPU, i)
+		sched_cores_tbl[sched_cores_nr++] = i;
+}
+
+int sched_acquire_worker_core(bool for_lc, unsigned int *core_out)
+{
+	if (!sched_ops || !sched_ops->acquire_worker_core)
+		return -ENOTSUP;
+	return sched_ops->acquire_worker_core(for_lc, core_out);
+}
+
+void sched_release_worker_core(unsigned int core)
+{
+	if (sched_ops && sched_ops->release_worker_core)
+		sched_ops->release_worker_core(core);
+}
 #include "ksched.h"
 #include "hw_timestamp.h"
 
@@ -165,6 +190,7 @@ static void sched_enable_kthread(struct proc *p, struct thread *th, unsigned int
 		poll_thread(th);
 		if (!p->has_directpath)
 			sched_steer_flows(p);
+		mc_update_proc_cores(p);
 	}
 
 	if (unlikely(!p->started))
@@ -179,12 +205,21 @@ static void sched_disable_kthread(struct thread *th, unsigned int last_core)
 	th->change_tsc = cur_tsc;
 	p->last_core[th - p->threads] = last_core;
 	list_add(&p->idle_threads, &th->idle_link);
-	if (!p->has_directpath)
-		sched_steer_flows(p);
 	if (!p->has_vfio_directpath) {
 		p->active_threads[th->at_idx] = p->active_threads[--p->active_thread_count];
 		p->active_threads[th->at_idx]->at_idx = th->at_idx;
-		if (lrpc_empty(&th->txpktq) && lrpc_empty(&th->txcmdq))
+		if (!p->has_directpath)
+			sched_steer_flows(p);
+		mc_update_proc_cores(p);
+		unsigned int slots = p->mc_worker_slots ? p->mc_worker_slots : 1U;
+		bool txcmd_empty = true;
+		for (unsigned int w = 0; w < slots; w++) {
+			if (!lrpc_empty(&th->txcmdq[w])) {
+				txcmd_empty = false;
+				break;
+			}
+		}
+		if (lrpc_empty(&th->txpktq) && txcmd_empty)
 			unpoll_thread(th);
 	} else {
 		p->active_thread_count--;
@@ -510,25 +545,34 @@ sched_measure_kthread_delay(struct proc *p, struct thread *th, uint64_t *thread_
 		*thread_delay += calc_delay_tsc(tmp);
 	}
 
-	/* RXQ: measure delay */
-	last_tail = th->last_rxq_tail;
-	cur_tail = ACCESS_ONCE(th->q_ptrs->rxq_wb);
-	last_head = th->last_rxq_head;
-	cur_head = ACCESS_ONCE(th->rxq.send_head);
-	th->last_rxq_head = cur_head;
-	th->last_rxq_tail = cur_tail;
+	/* RXQ: measure delay read-only across active poll_mask worker slots */
+	uint64_t pmask = mc_proc_poll_mask(p);
+	uint64_t max_rxq_del = 0;
+	unsigned int slots = p->mc_worker_slots ? p->mc_worker_slots : 1U;
+	for (unsigned int w = 0; w < slots; w++) {
+		if (!(pmask & (1ULL << w)) || !th->rxq[w].recv_head_wb)
+			continue;
+		last_tail = th->last_rxq_tail[w];
+		cur_tail = __atomic_load_n(th->rxq[w].recv_head_wb, __ATOMIC_ACQUIRE);
+		last_head = th->last_rxq_head[w];
+		cur_head = ACCESS_ONCE(th->rxq[w].send_head);
+		th->last_rxq_head[w] = cur_head;
+		th->last_rxq_tail[w] = cur_tail;
 
-	/* RXQ: update old standing queue signal */
-	*has_work |= cur_head != cur_tail;
-	*standing_queue |= wraps_lt(cur_tail, last_head);
+		*has_work |= cur_head != cur_tail;
+		*standing_queue |= wraps_lt(cur_tail, last_head);
 
-	/* RXQ: update new queueing delay signal */
-	/* FIXME: this only approximates queueing delay */
-	if (cur_head == cur_tail)
-		th->rxq_busy_since = UINT64_MAX;
-	else if (cur_tail != last_tail || th->rxq_busy_since == UINT64_MAX)
-		th->rxq_busy_since = cur_tsc;
-	 *thread_delay += calc_delay_tsc(th->rxq_busy_since);
+		if (cur_head == cur_tail) {
+			th->rxq_busy_since[w] = UINT64_MAX;
+		} else {
+			if (cur_tail != last_tail || th->rxq_busy_since[w] == UINT64_MAX)
+				th->rxq_busy_since[w] = cur_tsc;
+			tmp = calc_delay_tsc(th->rxq_busy_since[w]);
+			if (tmp > max_rxq_del)
+				max_rxq_del = tmp;
+		}
+	}
+	*thread_delay += max_rxq_del;
 
 	/* TIMER: measure delay and update signals */
 	tmp = *next_timer = ACCESS_ONCE(th->q_ptrs->next_timer_tsc);
@@ -748,8 +792,17 @@ static int sched_try_fast_rewake(struct thread *th)
 	 * requests in flight, we can just wake it back up directly without
 	 * wasting any extra time in the scheduler.
 	 */
-	if (ACCESS_ONCE(th->rxq.send_head) != lrpc_poll_send_tail(&th->rxq))
-		goto rewake;
+	{
+		uint64_t pmask = mc_proc_poll_mask(th->p);
+		unsigned int slots = th->p->mc_worker_slots ? th->p->mc_worker_slots : 1U;
+		for (unsigned int w = 0; w < slots; w++) {
+			if (!(pmask & (1ULL << w)) || !th->rxq[w].recv_head_wb)
+				continue;
+			if (ACCESS_ONCE(th->rxq[w].send_head) !=
+			    __atomic_load_n(th->rxq[w].recv_head_wb, __ATOMIC_ACQUIRE))
+				goto rewake;
+		}
+	}
 
 	h = &th->directpath_hwq;
 	if (h->enabled && hwq_busy(h, ACCESS_ONCE(*h->consumer_idx)))
@@ -850,6 +903,27 @@ void sched_poll(void)
 			s->idle = true;
 			bitmap_set(idle, core);
 			idle_cnt++;
+		}
+	}
+
+	/* Drain pending CEDE/idle transitions on cores reassigned to DPDK workers */
+	bitmap_for_each_set(sched_worker_cores, NCPU, core) {
+		s = &state[core];
+		if (s->wait && ksched_poll_run_done(core)) {
+			if (s->last_th) {
+				sched_disable_kthread(s->last_th, core);
+				proc_put(s->last_th->p);
+				s->last_th = NULL;
+			}
+			s->wait = false;
+		}
+		if (!s->wait && !s->idle && ksched_poll_idle(core)) {
+			if (s->cur_th) {
+				sched_disable_kthread(s->cur_th, core);
+				proc_put(s->cur_th->p);
+				s->cur_th = NULL;
+			}
+			s->idle = true;
 		}
 	}
 

@@ -670,12 +670,122 @@ static void ias_sched_poll(uint64_t now, int idle_cnt, bitmap_ptr_t idle)
 #endif
 }
 
+static inline bool ias_core_is_free(unsigned int core)
+{
+	return !bitmap_test(ias_reserved_cores, core) &&
+	       !bitmap_test(ias_ht_punished_cores, core) &&
+	       (bitmap_test(ias_idle_cores, core) || cores[core] == NULL);
+}
+
+static int ias_acquire_worker_core(bool for_lc, unsigned int *core_out)
+{
+	unsigned int core, tmp, chosen = NCPU;
+
+	if (sched_cores_nr <= 1)
+		return -ENOSPC;
+
+	/* Pass 1: free core whose HT sibling is also free */
+	if (!cfg.noht) {
+		sched_for_each_allowed_core(core, tmp) {
+			unsigned int sib = sched_siblings[core];
+			if (!ias_core_is_free(core))
+				continue;
+			if (sib < NCPU && ias_core_is_free(sib)) {
+				chosen = core;
+				break;
+			}
+		}
+	}
+	/* Pass 2: free core not sharing HT with an LC task */
+	if (chosen == NCPU && !cfg.noht) {
+		sched_for_each_allowed_core(core, tmp) {
+			unsigned int sib = sched_siblings[core];
+			if (!ias_core_is_free(core))
+				continue;
+			if (sib >= NCPU || !cores[sib] || !cores[sib]->is_lc) {
+				chosen = core;
+				break;
+			}
+		}
+	}
+	/* Pass 3: any free unreserved core */
+	if (chosen == NCPU) {
+		sched_for_each_allowed_core(core, tmp) {
+			if (ias_core_is_free(core)) {
+				chosen = core;
+				break;
+			}
+		}
+	}
+	/* Pass 4: unreserved BE core running above guarantee */
+	if (chosen == NCPU) {
+		sched_for_each_allowed_core(core, tmp) {
+			struct ias_data *sd = cores[core];
+			if (bitmap_test(ias_reserved_cores, core) || !sd || sd->is_lc)
+				continue;
+			if (sd->threads_active > sd->threads_guaranteed) {
+				chosen = core;
+				break;
+			}
+		}
+	}
+	/* Pass 5 (LC worker only): any unreserved BE core */
+	if (chosen == NCPU && for_lc) {
+		sched_for_each_allowed_core(core, tmp) {
+			struct ias_data *sd = cores[core];
+			if (bitmap_test(ias_reserved_cores, core) || !sd || sd->is_lc)
+				continue;
+			chosen = core;
+			break;
+		}
+	}
+	if (chosen == NCPU)
+		return -ENOSPC;
+
+	if (cores[chosen] != NULL) {
+		if (ias_idle_on_core(chosen) != 0)
+			return -EBUSY;
+	}
+
+	bitmap_clear(ias_idle_cores, chosen);
+	bitmap_set(ias_reserved_cores, chosen);
+	bitmap_clear(sched_allowed_cores, chosen);
+	bitmap_set(sched_worker_cores, chosen);
+
+	if (for_lc && !cfg.noht) {
+		unsigned int sib = sched_siblings[chosen];
+		if (sib < NCPU && bitmap_test(sched_allowed_cores, sib) &&
+		    !bitmap_test(ias_reserved_cores, sib) &&
+		    cores[sib] && !cores[sib]->is_lc)
+			ias_idle_on_core(sib);
+	}
+
+	sched_rebuild_cores_tbl();
+	*core_out = chosen;
+	return 0;
+}
+
+static void ias_release_worker_core(unsigned int core)
+{
+	if (core >= NCPU || !bitmap_test(sched_worker_cores, core))
+		return;
+	bitmap_clear(sched_worker_cores, core);
+	bitmap_clear(ias_reserved_cores, core);
+	bitmap_set(sched_allowed_cores, core);
+	bitmap_set(ias_idle_cores, core);
+	cores[core] = NULL;
+	ias_gen[core]++;
+	sched_rebuild_cores_tbl();
+}
+
 struct sched_ops ias_ops = {
 	.proc_attach		= ias_attach,
 	.proc_detach		= ias_detach,
 	.notify_congested	= ias_notify_congested,
 	.notify_core_needed	= ias_notify_core_needed,
 	.sched_poll		= ias_sched_poll,
+	.acquire_worker_core	= ias_acquire_worker_core,
+	.release_worker_core	= ias_release_worker_core,
 };
 
 /**

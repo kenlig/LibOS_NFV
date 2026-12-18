@@ -12,6 +12,7 @@
 #include <iokernel/queue.h>
 
 #include "defs.h"
+#include "mc.h"
 
 #define TX_PREFETCH_STRIDE 2
 
@@ -84,6 +85,7 @@ static void tx_prepare_tx_mbuf(struct rte_mbuf *buf, struct pkt *pkt)
 	priv_data->th = pkt->th;
 	priv_data->completion_data = pkt->compl;
 	priv_data->dst_ip = 0;
+	priv_data->worker_id = 0;
 
 	if (pkt->cmd.olflags & TXFLAG_LOCAL_HINT) {
 		buf->hash.rss = pkt->hash;
@@ -100,11 +102,32 @@ static void tx_prepare_tx_mbuf(struct rte_mbuf *buf, struct pkt *pkt)
 	proc_get(p);
 }
 
+void mc_tx_prepare_mbuf(struct rte_mbuf *buf, struct thread *th,
+			union txpkt_xmit_cmd cmd, unsigned long compl,
+			char *buffer, uint16_t hash, uint16_t worker_id)
+{
+	struct pkt pkt = {
+		.cmd = cmd,
+		.compl = compl,
+		.buffer = buffer,
+		.th = th,
+		.dst_ip = cmd.dst_ip,
+		.hash = hash,
+	};
+	struct tx_pktmbuf_priv *priv_data;
+	tx_prepare_tx_mbuf(buf, &pkt);
+	priv_data = rte_mbuf_to_priv(buf);
+	priv_data->worker_id = worker_id;
+}
+
 /*
  * Send a completion event to the runtime for the mbuf pointed to by obj.
  */
 bool tx_send_completion(void *obj)
 {
+	if (likely(!cfg.vfio_directpath))
+		return mc_tx_send_completion(obj);
+
 	struct rte_mbuf *buf;
 	struct tx_pktmbuf_priv *priv_data;
 	struct thread *th;
@@ -129,7 +152,7 @@ bool tx_send_completion(void *obj)
 	union rxq_cmd cmd = {0};
 	cmd.rxcmd = RX_NET_COMPLETE;
 	if (th->active) {
-		if (likely(lrpc_send(&th->rxq, cmd.lrpc_cmd,
+		if (likely(lrpc_send(&th->rxq[0], cmd.lrpc_cmd,
 			       priv_data->completion_data))) {
 			goto success;
 		}
@@ -392,10 +415,16 @@ static struct rte_mempool *tx_pktmbuf_completion_pool_create(const char *name,
 /*
  * Initialize tx state.
  */
+struct rte_mempool *tx_create_completion_pool_named(const char *name)
+{
+	return tx_pktmbuf_completion_pool_create(name, IOKERNEL_NUM_COMPLETIONS,
+			sizeof(struct tx_pktmbuf_priv), rte_socket_id());
+}
+
 int tx_init(void)
 {
-	if (cfg.vfio_directpath)
-		return 0;
+	/* In SoftNIC multi-core mode, each worker owns its own completion pool. */
+	return 0;
 
 	/* create a mempool to hold struct rte_mbufs and handle completions */
 	tx_mbuf_pool = tx_pktmbuf_completion_pool_create("TX_MBUF_POOL",

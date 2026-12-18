@@ -56,7 +56,7 @@ bool rx_send_to_runtime(struct proc *p, uint32_t hash, uint64_t cmd,
 		/* use the flow table to route to an active thread */
 		th = &p->threads[p->flow_tbl[hash % p->thread_count]];
 		thread_enable_sched_poll(th);
-		return lrpc_send(&th->rxq, cmd, payload);
+		return lrpc_send(&th->rxq[0], cmd, payload);
 	}
 
 	sched_add_core(p);
@@ -69,7 +69,7 @@ bool rx_send_to_runtime(struct proc *p, uint32_t hash, uint64_t cmd,
 	}
 
 	thread_enable_sched_poll(th);
-	return lrpc_send(&th->rxq, cmd, payload);
+	return lrpc_send(&th->rxq[0], cmd, payload);
 }
 
 
@@ -391,8 +391,9 @@ int rx_init(void)
 	if (cfg.vfio_directpath)
 		return 0;
 
-	/* create a mempool in shared memory to hold the rx mbufs */
-	dp.rx_mbuf_pool = rx_pktmbuf_pool_create_in_shm("RX_MBUF_POOL",
+	(void)rx_pktmbuf_pool_create_in_shm;
+	/* create an iokernel-private pktmbuf_pool (workers copy-forward to per-proc shm) */
+	dp.rx_mbuf_pool = rte_pktmbuf_pool_create("RX_MBUF_POOL",
 			IOKERNEL_NUM_MBUFS, MBUF_CACHE_SIZE,
 			sizeof(struct rx_priv_data), RTE_MBUF_DEFAULT_BUF_SIZE,
 			rte_socket_id());

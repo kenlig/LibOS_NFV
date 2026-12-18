@@ -11,7 +11,18 @@
 
 static bool softirq_iokernel_pending(struct kthread *k)
 {
-	return !lrpc_empty(&k->rxq);
+	uint64_t mask = runtime_rx_poll_mask();
+	unsigned int mc_w = runtime_mc_workers();
+
+	if (load_acquire(&k->iokernel_busy[0]))
+		return false;
+	while (mask) {
+		unsigned int w = (unsigned int)__builtin_ctzll(mask);
+		mask &= mask - 1ULL;
+		if (w < mc_w && !lrpc_empty(&k->rxq[w]))
+			return true;
+	}
+	return false;
 }
 
 static bool softirq_timer_pending(struct kthread *k, uint64_t now_tsc)
@@ -44,10 +55,10 @@ bool softirq_run_locked(struct kthread *k)
 	assert_preempt_disabled();
 	assert_spin_lock_held(&k->lock);
 
-	/* check for iokernel softirq work */
-	if (!k->iokernel_busy && softirq_iokernel_pending(k)) {
-		k->iokernel_busy = true;
-		thread_ready_head_locked(k->iokernel_softirq);
+	/* schedule single per-kthread softirq that batch-polls all active worker rxqs */
+	if (!load_acquire(&k->iokernel_busy[0]) && softirq_iokernel_pending(k)) {
+		k->iokernel_busy[0] = true;
+		thread_ready_head_locked(k->iokernel_softirq[0]);
 		work_done = true;
 	}
 

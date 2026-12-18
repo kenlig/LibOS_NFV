@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "defs.h"
+#include "mc.h"
 #include "sched.h"
 
 #define LOG_INTERVAL_US		(1000 * 1000)
@@ -62,6 +63,7 @@ static const struct init_entry iok_init_handlers[] = {
 	IOK_INITIALIZER(tx),
 	IOK_INITIALIZER(dp_clients),
 	IOK_INITIALIZER(dpdk_late),
+	IOK_INITIALIZER(mc),
 	IOK_INITIALIZER(directpath),
 	IOK_INITIALIZER(hw_timestamp),
 	IOK_INITIALIZER(dma),
@@ -140,31 +142,12 @@ void dataplane_loop(void)
 			rte_lcore_id());
 	fflush(stdout);
 
-	/* run until quit or killed */
+	(void)work_done;
+	/* sched_dp_core coordinates control messages, DPDK worker elasticity, and kthreads. */
 	for (;;) {
-		work_done = false;
-
-		/* handle a burst of ingress packets */
-		work_done |= rx_burst();
-
-		work_done |= dma_dequeue();
-
-		/* adjust core assignments */
+		dp_clients_rx_control_lrpcs();
+		mc_sched_poll();
 		sched_poll();
-
-		/* drain overflow completion queues */
-		work_done |= tx_drain_completions();
-
-		/* send a burst of egress packets */
-		work_done |= tx_burst();
-
-		/* process a batch of commands from runtimes */
-		work_done |= commands_rx();
-
-		/* handle control messages */
-		if (!work_done)
-			dp_clients_rx_control_lrpcs();
-
 		STAT_INC(LOOPS, 1);
 
 #if 0
@@ -271,6 +254,24 @@ int main(int argc, char *argv[])
 			cfg.noidlefastwake = true;
 		} else if (!strcmp(argv[i], "dpactiverss")) {
 			cfg.directpath_active_rss = true;
+		} else if (!strcmp(argv[i], "mcworkers")) {
+			if (i == argc - 1) {
+				fprintf(stderr, "missing mcworkers argument\n");
+				return -EINVAL;
+			}
+			cfg.mc_max_workers = (uint16_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "mclcmin")) {
+			if (i == argc - 1) {
+				fprintf(stderr, "missing mclcmin argument\n");
+				return -EINVAL;
+			}
+			cfg.mc_lc_w_min = (uint16_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "mclcmax")) {
+			if (i == argc - 1) {
+				fprintf(stderr, "missing mclcmax argument\n");
+				return -EINVAL;
+			}
+			cfg.mc_lc_w_max = (uint16_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "nohugepages")) {
 			cfg.no_hugepages = true;
 			cfg_transparent_hugepages_enabled = true;

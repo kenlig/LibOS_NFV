@@ -31,6 +31,7 @@ extern void net_rx_arp(struct mbuf *m);
 extern void net_rx_icmp(struct mbuf *m, const struct ip_hdr *iphdr,
 			uint16_t len);
 extern void net_rx_trans(struct mbuf *m);
+extern void net_rx_trans_batch(struct mbuf **ms, unsigned int nr);
 extern void tcp_rx_closed(struct mbuf *m);
 extern void tcp_free_rx_bufs(void);
 extern void net_rx_batch(struct mbuf **ms, unsigned int nr);
@@ -150,6 +151,8 @@ struct trans_entry;
 struct trans_ops {
 	/* receive an ingress packet */
 	void (*recv) (struct trans_entry *e, struct mbuf *m);
+	/* optional: receive a batch of ingress packets for the same entry */
+	void (*recv_batch) (struct trans_entry *e, struct mbuf **ms, unsigned int nr);
 	/* propagate a network error */
 	void (*err) (struct trans_entry *e, int err);
 };
@@ -160,6 +163,7 @@ struct lport_entry {
 	struct list_node link;
 	size_t nr_active_entries;
 	size_t nr_reserved_entries;
+	uint8_t affinity_slot;
 
 	// fields that do not change after creation
 	struct netaddr laddr;

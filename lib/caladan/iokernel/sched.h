@@ -72,6 +72,8 @@ struct sched_ops {
 	 * should make adjustments and allocate idle cores during this phase.
 	 */
 	void (*sched_poll)(uint64_t now, int idle_cnt, bitmap_ptr_t idle);
+	int (*acquire_worker_core)(bool for_lc, unsigned int *core_out);
+	void (*release_worker_core)(unsigned int core);
 };
 
 
@@ -135,6 +137,10 @@ extern void sched_poll(void);
 extern int sched_add_core(struct proc *p);
 extern int sched_attach_proc(struct proc *p);
 extern void sched_detach_proc(struct proc *p);
+extern int sched_acquire_worker_core(bool for_lc, unsigned int *core_out);
+extern void sched_release_worker_core(unsigned int core);
+extern void sched_rebuild_cores_tbl(void);
+DECLARE_BITMAP(sched_worker_cores, NCPU);
 
 
 /*

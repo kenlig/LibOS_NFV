@@ -45,6 +45,7 @@
 #include <base/log.h>
 
 #include "defs.h"
+#include "mc.h"
 #include "sched.h"
 
 #define RX_RING_SIZE 256
@@ -92,7 +93,7 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 {
 	struct rte_eth_conf port_conf = port_conf_default;
 	char eth_name[RTE_ETH_NAME_MAX_LEN];
-	const uint16_t rx_rings = 1, tx_rings = 1;
+	uint16_t rx_rings = 1, tx_rings = 1;
 	uint16_t nb_rxd = RX_RING_SIZE;
 	uint16_t nb_txd = TX_RING_SIZE;
 	int retval;
@@ -149,6 +150,10 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	// bnxt requires packets to be at least 52 bytes.
 	if (!strncmp(dev_info.driver_name, "net_bnxt", strlen("net_bnxt")))
 		iok_info->min_pkt_size = 52;
+
+	mc_select_worker_count(dev_info.max_rx_queues, dev_info.max_tx_queues, is_tap);
+	rx_rings = mc_max_workers;
+	tx_rings = mc_max_workers;
 
 	/* Configure the Ethernet device. */
 	retval = rte_eth_dev_configure(port, rx_rings, tx_rings, &port_conf);
@@ -225,6 +230,9 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	} else if (!is_tap) {
 		log_warn("Couldn't query RSS parameters");
 	}
+	retval = mc_flow_probe_and_init_reta(dev_info.reta_size, dev_info.flow_type_rss_offloads);
+	if (retval < 0)
+		return retval;
 	return 0;
 }
 
@@ -277,7 +285,7 @@ int dpdk_init(void)
 	/* use our assigned core */
 	sprintf(buf, "%d", sched_dp_core);
 	ARGV(buf);
-	ARGV("--socket-mem=128");
+	ARGV(cfg.vfio_directpath ? "--socket-mem=128" : "--socket-mem=768");
 
 	if (cfg.vfio_directpath) {
 		ARGV("--vdev=net_tap0");

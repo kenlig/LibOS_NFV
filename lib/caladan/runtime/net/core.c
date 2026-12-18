@@ -155,22 +155,48 @@ static uint32_t compute_flow_affinity(uint8_t ipproto, uint16_t local_port,
 	return ret % (uint32_t)maxks;
 }
 
-static void net_rx_send_completion(shmptr_t data)
+static void net_rx_send_completion_w(uint16_t w, shmptr_t data)
 {
 	struct kthread *k;
-
 	union txcmdq_cmd cmd;
+
 	cmd.reserved = 0;
 	cmd.txcmd = TXCMD_NET_COMPLETE;
 
 	k = getk();
-	if (unlikely(!lrpc_send(&k->txcmdq, cmd.lrpc_cmd, data))) {
+	if (unlikely(!lrpc_send(&k->txcmdq[w], cmd.lrpc_cmd, data))) {
 		WARN();
 	}
 	putk();
 }
 
+static void net_rx_send_completion(shmptr_t data)
+{
+	net_rx_send_completion_w(0, data);
+}
 
+static void net_rx_release_mc_slot(struct mbuf *m)
+{
+	const size_t stride = (size_t)IOK_MC_RX_SLOTS_PER_WORKER * IOK_MC_RX_SLOT_SIZE;
+	uintptr_t off = (uintptr_t)m - (uintptr_t)netcfg.rx_region.base;
+	uint16_t w = (uint16_t)(off / stride);
+
+	net_rx_send_completion_w(w, (shmptr_t)off);
+}
+
+static struct mbuf *net_rx_alloc_mbuf_mc(shmptr_t data, union rxq_cmd cmd)
+{
+	BUILD_ASSERT(sizeof(struct mbuf) <= IOK_MC_RX_DATA_OFFSET);
+	char *slot = shmptr_to_ptr(&netcfg.rx_region, data, IOK_MC_RX_SLOT_SIZE);
+	struct mbuf *m = (struct mbuf *)slot;
+	unsigned char *buf = (unsigned char *)slot + IOK_MC_RX_DATA_OFFSET;
+
+	mbuf_init(m, buf, cmd.len, 0);
+	m->len = cmd.len;
+	m->csum_type = cmd.csum_type;
+	m->release = net_rx_release_mc_slot;
+	return m;
+}
 
 static struct mbuf *net_rx_alloc_mbuf(shmptr_t data, union rxq_cmd cmd)
 {
@@ -337,49 +363,166 @@ static void handle_tx_completion(unsigned long payload)
 	mbuf_free(compl->m);
 }
 
-static void iokernel_softirq_poll(struct kthread *k)
+static void net_rx_mc_batch(struct mbuf **ms, unsigned int nr)
 {
-	struct mbuf *m;
-	union rxq_cmd cmd;
-	unsigned long payload;
+	struct mbuf *l4_ms[64];
+	unsigned int n_l4 = 0;
 
-	while (true) {
-		if (!lrpc_recv(&k->rxq, &cmd.lrpc_cmd, &payload))
-			break;
+	for (unsigned int i = 0; i < nr; i++) {
+		struct mbuf *m = ms[i];
+		const struct eth_hdr *llhdr;
+		const struct ip_hdr *iphdr;
+		uint16_t len;
 
-		switch (cmd.rxcmd) {
-		case RX_NET_RECV:
-			m = net_rx_alloc_mbuf(payload, cmd);
+		if (i + 4 < nr)
+			prefetch(ms[i + 4]->data);
+
+		STAT(RX_PACKETS)++;
+		STAT(RX_BYTES) += mbuf_length(m);
+
+		llhdr = mbuf_pull_hdr_or_null(m, *llhdr);
+		if (unlikely(!llhdr))
+			goto drop;
+		if (unlikely(ntoh16(llhdr->type) == ETHTYPE_ARP)) {
+			net_rx_arp(m);
+			continue;
+		}
+		if (unlikely(ntoh16(llhdr->type) != ETHTYPE_IP ||
+			     memcmp(llhdr->dhost.addr, netcfg.mac.addr,
+				    sizeof(llhdr->dhost.addr)) != 0))
+			goto drop;
+
+		mbuf_mark_network_offset(m);
+		iphdr = mbuf_pull_hdr_or_null(m, *iphdr);
+		if (unlikely(!iphdr))
+			goto drop;
+		if (m->csum_type != CHECKSUM_TYPE_UNNECESSARY) {
+			if (chksum_internet(iphdr, sizeof(*iphdr)))
+				goto drop;
+		}
+		if (unlikely(!ip_hdr_supported(iphdr)))
+			goto drop;
+		len = ntoh16(iphdr->len) - sizeof(*iphdr);
+		if (unlikely(mbuf_length(m) < len))
+			goto drop;
+		if (len < mbuf_length(m))
+			mbuf_trim(m, mbuf_length(m) - len);
+
+		if (likely(iphdr->proto == IPPROTO_UDP || iphdr->proto == IPPROTO_TCP)) {
+			l4_ms[n_l4++] = m;
+		} else if (iphdr->proto == IPPROTO_ICMP) {
+			net_rx_icmp(m, iphdr, len);
+		} else if (iphdr->proto == IPPROTO_DIRECTPATH_ARP_ENCAP) {
+			net_rx_arp(m);
+		} else {
+			goto drop;
+		}
+		continue;
+drop:
+		log_warn_ratelimited("dropping");
+		mbuf_drop(m);
+	}
+
+	if (likely(n_l4 > 0))
+		net_rx_trans_batch(l4_ms, n_l4);
+}
+
+static unsigned int iokernel_softirq_poll_one(struct kthread *k, uint16_t w,
+					      bool copy_fwd)
+{
+	struct mbuf *ms[64];
+	union rxq_cmd cmds[64];
+	unsigned long payloads[64];
+	unsigned int n = 0, n_rx = 0;
+
+	while (n < 64 && lrpc_recv(&k->rxq[w], &cmds[n].lrpc_cmd, &payloads[n])) {
+		if (copy_fwd && likely(cmds[n].rxcmd == RX_NET_RECV)) {
+			char *slot = shmptr_to_ptr(&netcfg.rx_region, payloads[n], IOK_MC_RX_SLOT_SIZE);
+			__builtin_prefetch(slot, 1, 1);
+			__builtin_prefetch(slot + IOK_MC_RX_DATA_OFFSET, 0, 1);
+		}
+		n++;
+	}
+	if (n == 0)
+		return 0;
+
+	for (unsigned int i = 0; i < n; i++) {
+		switch (cmds[i].rxcmd) {
+		case RX_NET_RECV: {
+			struct mbuf *m = copy_fwd ? net_rx_alloc_mbuf_mc(payloads[i], cmds[i])
+						  : net_rx_alloc_mbuf(payloads[i], cmds[i]);
 			if (unlikely(!m)) {
 				STAT(DROPS)++;
 				continue;
 			}
-			net_rx_one(m);
+			ms[n_rx++] = m;
 			break;
-
+		}
 		case RX_NET_COMPLETE:
-			handle_tx_completion(payload);
+			handle_tx_completion(payloads[i]);
 			break;
-
 		case RX_REFILL_BUFS:
 			BUG_ON(!net_ops.trigger_rx_refill);
 			net_ops.trigger_rx_refill();
 			break;
-
 		default:
-			panic("net: invalid RXQ cmd '%hu'", cmd.rxcmd);
+			panic("net: invalid RXQ cmd '%hu'", cmds[i].rxcmd);
 		}
 	}
+	if (likely(n_rx > 0))
+		net_rx_mc_batch(ms, n_rx);
+	return n;
+}
+
+static bool iokernel_softirq_any_pending(struct kthread *k)
+{
+	uint64_t mask = runtime_rx_poll_mask();
+	unsigned int mc_w = runtime_mc_workers();
+
+	while (mask) {
+		unsigned int w = (unsigned int)__builtin_ctzll(mask);
+		mask &= mask - 1ULL;
+		if (w < mc_w && !lrpc_empty(&k->rxq[w]))
+			return true;
+	}
+	return false;
 }
 
 static void iokernel_softirq(void *arg)
 {
-	struct kthread *k = arg;
+	struct iok_softirq_arg *sa = arg;
+	struct kthread *k = sa->k;
+	bool copy_fwd = iok.iok_info && iok.iok_info->mc_copy_forward;
+	unsigned int mc_w = runtime_mc_workers();
 
 	while (true) {
-		iokernel_softirq_poll(k);
+		unsigned int total = 0;
+		for (int round = 0; round < 2; round++) {
+			uint64_t mask = runtime_rx_poll_mask();
+			unsigned int rcnt = 0;
+			while (mask) {
+				unsigned int w = (unsigned int)__builtin_ctzll(mask);
+				mask &= mask - 1ULL;
+				if (w < mc_w)
+					rcnt += iokernel_softirq_poll_one(k, (uint16_t)w, copy_fwd);
+			}
+			total += rcnt;
+			if (rcnt == 0 || total >= 128)
+				break;
+		}
+		if (total >= 128 && iokernel_softirq_any_pending(k)) {
+			thread_yield();
+			continue;
+		}
 		preempt_disable();
-		k->iokernel_busy = false;
+		if (iokernel_softirq_any_pending(k)) {
+			preempt_enable();
+			continue;
+		}
+		/* Never acquire k->lock here: an idle spinning kthread holds k->lock
+		 * throughout schedule(), so locking k->lock from a stealing kthread
+		 * deadlocks permanently. Match native Caladan's lockless release. */
+		store_release(&k->iokernel_busy[0], false);
 		thread_park_and_preempt_enable();
 	}
 }
@@ -772,11 +915,13 @@ int net_init_thread(void)
 	struct kthread *k = myk();
 	thread_t *th;
 
-	th = thread_create(iokernel_softirq, k);
+	k->iok_softirq_args[0].k = k;
+	k->iok_softirq_args[0].worker_id = 0;
+	k->iokernel_busy[0] = false;
+	th = thread_create(iokernel_softirq, &k->iok_softirq_args[0]);
 	if (!th)
 		return -ENOMEM;
-
-	k->iokernel_softirq = th;
+	k->iokernel_softirq[0] = th;
 
 	tcache_init_perthread(mbuf_tcache, &perthread_get(mbuf_pt));
 

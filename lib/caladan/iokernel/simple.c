@@ -321,12 +321,56 @@ static void simple_sched_poll(uint64_t now, int idle_cnt, bitmap_ptr_t idle)
 	}
 }
 
+static int simple_acquire_worker_core(bool for_lc, unsigned int *core_out)
+{
+	unsigned int core, tmp, chosen = NCPU;
+	(void)for_lc;
+
+	if (sched_cores_nr <= 1)
+		return -ENOSPC;
+	chosen = bitmap_find_next_set(simple_idle_cores, NCPU, 0);
+	if (chosen == NCPU) {
+		sched_for_each_allowed_core(core, tmp) {
+			if (cores[core] && cores[core]->threads_active > cores[core]->threads_guaranteed) {
+				chosen = core;
+				break;
+			}
+		}
+	}
+	if (chosen == NCPU)
+		return -ENOSPC;
+	if (!bitmap_test(simple_idle_cores, chosen)) {
+		if (sched_idle_on_core(0, chosen) != 0)
+			return -EBUSY;
+		simple_cleanup_core(chosen);
+	}
+	bitmap_clear(simple_idle_cores, chosen);
+	bitmap_clear(sched_allowed_cores, chosen);
+	bitmap_set(sched_worker_cores, chosen);
+	sched_rebuild_cores_tbl();
+	*core_out = chosen;
+	return 0;
+}
+
+static void simple_release_worker_core(unsigned int core)
+{
+	if (core >= NCPU || !bitmap_test(sched_worker_cores, core))
+		return;
+	bitmap_clear(sched_worker_cores, core);
+	bitmap_set(sched_allowed_cores, core);
+	bitmap_set(simple_idle_cores, core);
+	cores[core] = NULL;
+	sched_rebuild_cores_tbl();
+}
+
 struct sched_ops simple_ops = {
 	.proc_attach		= simple_attach,
 	.proc_detach		= simple_detach,
 	.notify_congested	= simple_notify_congested,
 	.notify_core_needed	= simple_notify_core_needed,
 	.sched_poll		= simple_sched_poll,
+	.acquire_worker_core	= simple_acquire_worker_core,
+	.release_worker_core	= simple_release_worker_core,
 };
 
 /**
