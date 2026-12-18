@@ -1,7 +1,3 @@
-[submodule "lib/shenango"]
-	path = lib/caladan
-	url = https://github.com/shenango/caladan.git
-	ignore = dirty
 [submodule "lib/glibc"]
 	path = lib/glibc
 	url = https://github.com/bminor/glibc.git
@@ -19,3 +15,18 @@
 [submodule "lib/jiftools"]
 	path = lib/jiftools
 	url = https://github.com/bsdinis/jiftools.git
+[submodule "lib/caladan/dpdk"]
+	path = lib/caladan/dpdk
+	url = https://github.com/DPDK/dpdk
+[submodule "lib/caladan/spdk"]
+	path = lib/caladan/spdk
+	url = https://github.com/spdk/spdk
+[submodule "lib/caladan/rdma-core"]
+	path = lib/caladan/rdma-core
+	url = https://github.com/linux-rdma/rdma-core
+[submodule "lib/caladan/apps/storage_service/snappy"]
+	path = lib/caladan/apps/storage_service/snappy
+	url = https://github.com/google/snappy.git
+[submodule "lib/caladan/deps/pcm"]
+	path = lib/caladan/deps/pcm
+	url = https://github.com/opcm/pcm.git

@@ -1,0 +1,3 @@
+obj-m += ksched.o fake_idle.o
+
+ksched-y := ksched_main.o uintr.o
